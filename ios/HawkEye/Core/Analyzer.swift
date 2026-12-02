@@ -69,4 +69,7 @@ struct SessionRecord: Codable, Identifiable {
     var calibrationFrameTime: Double = 1.0
     var analysis: Analysis?
     var note: String = ""
+    /// Live matches: the camera's intrinsics and its position from the court calibration.
+    var intrinsics: Intrinsics? = nil
+    var cameraPose: CameraPose? = nil
 }

@@ -69,8 +69,9 @@ struct MatchView: View {
     @EnvironmentObject var store: Store
     var onFinish: (String?) -> Void
     @StateObject private var engine = MatchEngine()
-    @StateObject private var link = DualLink()
-    @State private var role: DuoRole = .solo
+    @StateObject private var link = MatchView.makeLink()
+    @State private var duo = false
+    private var role: DuoRole { duo ? link.role : .solo }
     @State private var quality: CaptureQuality = .uhd60
     @State private var mode: Mode = .singles
     @State private var calibrating = false
@@ -87,8 +88,9 @@ struct MatchView: View {
             }
             .ignoresSafeArea()
             HStack(alignment: .top) {
-                panel
-                    .padding(12).frame(width: 250, alignment: .leading)
+                // Scrolls only when the setup steps no longer fit on the screen.
+                ViewThatFits(in: .vertical) { panel.padding(12); ScrollView { panel.padding(12) } }
+                    .frame(width: 250, alignment: .leading)
                     .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
                     .foregroundStyle(.white).tint(.yellow)
                 Spacer()
@@ -121,6 +123,13 @@ struct MatchView: View {
         .onAppear(perform: setup)
         .onDisappear { engine.shutdown(); link.stop() }
         .onChange(of: engine.landings.count) { _, n in debugAutoReplay(n) }
+        .onChange(of: link.connected) { _, on in if on { engine.sendStatus() } }
+        // Here rather than inside the panel: the panel exists twice (fitting / scrolling).
+        .onChange(of: quality) { _, v in engine.configure(v, store: store) }
+        .onChange(of: duo) { _, on in
+            if on { link.startPairing() } else { link.stop() }
+            engine.link = on ? link : nil
+        }
     }
 
     @ViewBuilder private var panel: some View {
@@ -132,16 +141,23 @@ struct MatchView: View {
             }
             switch engine.phase {
             case .setup, .ready:
-                Picker("模式", selection: $role) { ForEach(DuoRole.allCases, id: \.self) { Text($0.cn).tag($0) } }
-                    .pickerStyle(.menu)
-                    .onChange(of: role) { _, r in link.start(r); engine.link = r == .solo ? nil : link }
-                if role != .solo { duoStatus }
+                Picker("模式", selection: $duo) { Text("单机").tag(false); Text("双机").tag(true) }
+                    .pickerStyle(.segmented)
+                if duo && !link.connected {
+                    pairing
+                } else {
+                if duo { duoStatus }
                 Text(role == .solo ? "1 手机横放在三脚架上，斜对着要判的线，整块场地尽量都在画面里。点画面对焦。"
                                    : "1 两部手机各放在一端底线后面的中间，三脚架尽量高，整块场地都在画面里。点画面对焦。").font(.caption)
                 Picker("画质", selection: $quality) { ForEach(engine.supportedQualities) { Text($0.label).tag($0) } }
                     .pickerStyle(.segmented)
-                    .onChange(of: quality) { _, v in engine.configure(v, store: store) }
                 if quality == .uhd120 { Text("4K 120 很占空间（约 1 GB/分钟），实时处理也可能跟不上。").font(.caption2).foregroundStyle(.orange) }
+                if let k = engine.intrinsics {
+                    Label(String(format: "内参已自动获取：焦距 %.0f px · 水平视角 %.0f°%@", k.fx, k.hfov, k.source == "fov" ? "（按镜头视角估算）" : ""),
+                          systemImage: "camera.metering.center.weighted").font(.caption2).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("正在读取相机内参…").font(.caption2).foregroundStyle(.secondary)
+                }
                 Toggle("锁定曝光/对焦", isOn: Binding(get: { engine.locked }, set: { engine.setLocked($0) }))
                 Toggle("快门 1/1000", isOn: Binding(get: { engine.fastShutter }, set: { engine.setFastShutter($0) }))
                 Text("2 在画面上点场地线交点（先点几个角）。").font(.caption)
@@ -154,13 +170,17 @@ struct MatchView: View {
                 .buttonStyle(.bordered)
                 if let cal = engine.calibration {
                     Text(String(format: "已标定 %d 点，误差 %.1f px · %@", cal.nPoints, cal.residualRMS, engine.mode.cn)).font(.caption).foregroundStyle(.green)
+                    if let p = engine.cameraPose { poseText(p) }
                     if role == .guest {
-                        Text("3 标定好了，等 A 端开始比赛（会自动开始）。").font(.caption).foregroundStyle(.yellow)
+                        Text("3 两部都标定好后，任意一部点开始，两部一起录。开始后不要再碰手机。").font(.caption)
+                        if !link.peerCalibrated { Text("等 A 端标定…").font(.caption2).foregroundStyle(.orange) }
+                        Button("开始比赛") { link.send(DuoMessage(kind: .start)) }.buttonStyle(.borderedProminent).disabled(!link.peerCalibrated)
                     } else {
-                        Text("3 开始比赛后不要再碰手机。前 4 秒在建立背景。").font(.caption)
-                        if role == .host && !link.peerCalibrated { Text("B 端还没连上或还没标定，开始后只用这一部手机。").font(.caption2).foregroundStyle(.orange) }
+                        Text(role == .host ? "3 两部都标定好后，任意一部点开始，两部一起录。开始后不要再碰手机。" : "3 开始比赛后不要再碰手机。前 4 秒在建立背景。").font(.caption)
+                        if role == .host && !link.peerCalibrated { Text("B 端还没标定，现在开始只用这一部手机。").font(.caption2).foregroundStyle(.orange) }
                         Button("开始比赛") { startMatch() }.buttonStyle(.borderedProminent)
                     }
+                }
                 }
                 Text(engine.status).font(.caption2).foregroundStyle(.secondary)
             case .playing:
@@ -180,12 +200,50 @@ struct MatchView: View {
         }
     }
 
+    /// Camera position from the calibration + intrinsics, and whether the two agree.
+    @ViewBuilder private func poseText(_ p: CameraPose) -> some View {
+        let behind = p.y < 0 ? String(format: "近端底线后 %.1f m", -p.y) : String(format: "近端底线前 %.1f m", p.y)
+        Text(String(format: "相机高 %.2f m · %@ · 离中线 %.1f m", p.z, behind, p.x - Court.width / 2)).font(.caption2).fixedSize(horizontal: false, vertical: true)
+        if !p.consistent {
+            Text(String(format: "标定点和相机内参对不上（直角偏 %.1f°，比例差 %.0f%%），多半有点点错了，建议重新标定。", p.axisAngleError, p.scaleError * 100))
+                .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Two-phone mode before pairing: phones on the same Wi-Fi that have two-phone mode open.
+    @ViewBuilder private var pairing: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("同一个 Wi-Fi 下打开“双机”的手机会出现在这里。两部手机互相点选对方，就配对成功。").font(.caption).fixedSize(horizontal: false, vertical: true)
+            Text("本机编号 \(link.myCode)").font(.caption.bold())
+            if link.peers.isEmpty {
+                HStack(spacing: 6) { ProgressView(); Text("正在找附近的手机…").font(.caption2) }
+            }
+            ForEach(link.peers) { p in
+                Button { link.select(p) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(p.label, systemImage: p.iSelected ? "checkmark.circle.fill" : "iphone").font(.callout)
+                        if p.theySelected && !p.iSelected { Text("想和你配对，点一下确认").font(.caption2).foregroundStyle(.yellow) }
+                        else if p.iSelected { Text("已选择，等对方也选你…").font(.caption2).foregroundStyle(.secondary) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
     @ViewBuilder private var duoStatus: some View {
         VStack(alignment: .leading, spacing: 2) {
             if link.connected {
-                Label("已连接：\(link.peerName ?? "")", systemImage: "link").font(.caption).foregroundStyle(.green)
+                HStack {
+                    Label("已配对：\(link.peerName ?? "") · 本机是 \(link.role.cn)", systemImage: "link").font(.caption).foregroundStyle(.green)
+                    if engine.phase == .setup || engine.phase == .ready { Button("取消") { link.unpair() }.font(.caption2) }
+                }
                 if role == .guest, let rtt = link.roundTrip { Text(String(format: "时钟已对齐（误差 < %.0f ms）", max(1, (rtt * 500).rounded(.up)))).font(.caption2) }
                 if role == .host { Text(link.peerCalibrated ? String(format: "B 端已标定（误差 %.1f px）", link.peerRMS ?? 0) : "B 端还没标定").font(.caption2) }
+                if let mine = engine.cameraPose, let other = link.peerCamera {
+                    Text(String(format: "两部手机相距 %.2f m（由两边的标定算出）", mine.distance(to: other))).font(.caption2).fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Label(role == .host ? "等待 B 端连接…" : "正在找 A 端…", systemImage: "antenna.radiowaves.left.and.right").font(.caption).foregroundStyle(.orange)
             }
@@ -209,6 +267,17 @@ struct MatchView: View {
             .buttonStyle(.borderedProminent)
             .disabled(engine.landings.isEmpty)
         }
+    }
+
+    /// Debug builds: HAWKEYE_DUO_ROLE=host|guest fixes the id (host gets the smaller one) and
+    /// pairs with the first phone found, for two-simulator tests without tapping.
+    static func makeLink() -> DualLink {
+        #if DEBUG
+        if let r = ProcessInfo.processInfo.environment["HAWKEYE_DUO_ROLE"] {
+            return DualLink(id: r == "host" ? "0000host" : "1111guest", autoSelect: true)
+        }
+        #endif
+        return DualLink()
     }
 
     private func setup() {
@@ -243,13 +312,15 @@ struct MatchView: View {
         let env = ProcessInfo.processInfo.environment
         if let f = env["HAWKEYE_LIVE_CAL"], let d = try? Data(contentsOf: URL(fileURLWithPath: f)),
            let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let cp = j["court_points"] as? [String: [Double]] {
-            if let r = env["HAWKEYE_DUO_ROLE"].flatMap(DuoRole.init(rawValue:)) { role = r; link.start(r); engine.link = link }
+            if env["HAWKEYE_DUO_ROLE"] != nil { duo = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 engine.setCalibration(cp.mapValues { Pt($0[0], $0[1]) })
-                guard env["HAWKEYE_LIVE_AUTOSTART"] != nil, role != .guest else { return }
-                // Host: wait (up to 30 s) until the other phone is calibrated.
+                guard env["HAWKEYE_LIVE_AUTOSTART"] != nil else { return }
+                // Two phones: wait until paired; the host then waits (up to 30 s) for B's calibration.
                 func tryStart(_ n: Int) {
-                    if role != .host || link.peerCalibrated || n > 60 { startMatch() }
+                    if duo && !link.connected && n < 60 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tryStart(n + 1) }; return }
+                    if role == .guest { return }
+                    if role != .host || link.peerCalibrated || n > 120 { startMatch() }
                     else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tryStart(n + 1) } }
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tryStart(0) }

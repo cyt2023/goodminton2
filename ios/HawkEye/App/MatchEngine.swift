@@ -4,6 +4,7 @@ import CoreImage
 import CoreML
 import SwiftUI
 import UIKit
+import simd
 
 /// Recording quality. 4K gives sharper zoomed snapshots and more precise calibration;
 /// 4K 120 needs an iPhone Pro (16 Pro or newer) and fills storage twice as fast.
@@ -96,6 +97,10 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     @Published var sessionID: String?
     @Published var locked = false
     @Published var fastShutter = false
+    /// Camera intrinsics, read from the camera before the match (no checkerboard needed).
+    @Published private(set) var intrinsics: Intrinsics?
+    /// Where the camera stands, from the court calibration and the intrinsics.
+    @Published private(set) var cameraPose: CameraPose?
 
     var fps: Double = 60
     var mode: Mode = .singles
@@ -131,6 +136,8 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
     // Shared between queues, guarded by lock.
     private var latest: CVPixelBuffer?
+    private var latestK: Intrinsics?
+    private var fovK: Intrinsics?       // fallback when the camera does not deliver its matrix
     private var ring: [(index: Int, bgra: [UInt8])] = []
     private var pending = 0
     // captureQueue only.
@@ -140,6 +147,7 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private var videoURL: URL?
     private var firstPTS: CMTime?
     private var frameIndex = 0
+    private var frameCounter = 0
     // procQueue only.
     private var tracker: LiveTracker?
     private var monitor: LandingMonitor?
@@ -188,9 +196,16 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 if let c = out.connection(with: .video) {
                     if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = .off }
                     if c.isVideoRotationAngleSupported(0) { c.videoRotationAngle = 0 }
+                    if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = true }
                 }
             }
             session.commitConfiguration()
+            let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription)
+            let fov = Double(cam.activeFormat.videoFieldOfView)
+            if fov > 1 {
+                let w = Double(dims.width), h = Double(dims.height), f = w / 2 / tan(fov / 2 * .pi / 180)
+                lock.lock(); fovK = Intrinsics(fx: f, fy: f, cx: w / 2, cy: h / 2, width: w, height: h, source: "fov"); latestK = nil; lock.unlock()
+            }
             device = cam
             if !session.isRunning { session.startRunning() }
             publish(ok ? "\(quality.label) · 防抖已关" : "这台手机不支持 \(quality.label)，用默认格式")
@@ -222,8 +237,21 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         points = pts
         calibration = Calibration(points: pts)
         if calibration != nil && phase == .setup { phase = .ready }
-        link?.send(DuoMessage(kind: .status, calibrated: calibration != nil, rms: calibration?.residualRMS))
+        lock.lock()
+        let K = latestK ?? fovK
+        let size = latest.map { CGSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0)) } ?? frameSize
+        lock.unlock()
+        if let K { intrinsics = K }
+        // Calibration points are in pixels of the camera frame; the intrinsics too, but rescale in case.
+        if let cal = calibration, let K { cameraPose = CameraModel.pose(cal, K.scaled(toWidth: Double(size.width), height: Double(size.height))) } else { cameraPose = nil }
+        sendStatus()
         return calibration != nil
+    }
+
+    /// Tell the other phone whether this one is calibrated (also right after pairing).
+    /// It gets this camera's position in ITS court coordinates (B's court is A's rotated 180 degrees).
+    func sendStatus() {
+        link?.send(DuoMessage(kind: .status, calibrated: calibration != nil, rms: calibration?.residualRMS, camera: cameraPose?.rotated))
     }
 
     @MainActor func start() throws {
@@ -239,6 +267,8 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         rec.mode = mode
         rec.calibrationPoints = points
         rec.calibrationFrameTime = 0
+        lock.lock(); rec.intrinsics = latestK ?? fovK; lock.unlock()
+        rec.cameraPose = cameraPose
         rec.note = "实时比赛"
         let dir = store.folder(rec)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -285,6 +315,9 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     /// Messages from the other phone (main queue).
     func receive(_ m: DuoMessage) {
         switch m.kind {
+        case .start where role == .host && phase == .ready:
+            // B pressed start: start here, which starts B too.
+            MainActor.assumeIsolated { try? start() }
         case .start where role == .guest && phase == .ready:
             if let md = m.mode { mode = md }
             MainActor.assumeIsolated { try? start() }
@@ -358,7 +391,19 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     /// One camera frame (captureQueue).
     func ingest(_ sb: CMSampleBuffer) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        lock.lock(); latest = pb; lock.unlock()
+        // Intrinsic matrix of this frame, in pixels of the buffer (it shifts slightly with focus).
+        var k: Intrinsics?
+        if let d = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
+           d.count >= MemoryLayout<matrix_float3x3>.size {
+            let m = d.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) }
+            k = Intrinsics(fx: Double(m.columns.0.x), fy: Double(m.columns.1.y), cx: Double(m.columns.2.x), cy: Double(m.columns.2.y),
+                           width: Double(CVPixelBufferGetWidth(pb)), height: Double(CVPixelBufferGetHeight(pb)), source: "frame")
+        }
+        lock.lock(); latest = pb; if let k { latestK = k }; let shown = latestK ?? fovK; lock.unlock()
+        if !playing, frameCounter % 30 == 0, let shown {
+            DispatchQueue.main.async { if self.intrinsics != shown { self.intrinsics = shown } }
+        }
+        frameCounter += 1
         guard playing else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         if writer == nil, let url = videoURL {
@@ -590,6 +635,12 @@ final class MatchEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             return (r, o)
         }
         if let fr = Double(exactly: AVURLAsset(url: url).tracks(withMediaType: .video).first?.nominalFrameRate ?? 30) { fps = fr.rounded() }
+        // A video file has no intrinsic matrix: HAWKEYE_LIVE_HFOV=<degrees> stands in for the camera's.
+        if let fov = ProcessInfo.processInfo.environment["HAWKEYE_LIVE_HFOV"].flatMap(Double.init),
+           let sz = AVURLAsset(url: url).tracks(withMediaType: .video).first?.naturalSize {
+            let f = Double(sz.width) / 2 / tan(fov / 2 * .pi / 180)
+            lock.lock(); fovK = Intrinsics(fx: f, fy: f, cx: Double(sz.width) / 2, cy: Double(sz.height) / 2, width: Double(sz.width), height: Double(sz.height), source: "fov"); lock.unlock()
+        }
         captureQueue.async { [self] in
             if let (_, o) = reader(), let sb = o.copyNextSampleBuffer() { ingest(sb) }
             publish("调试：用视频文件代替相机")
